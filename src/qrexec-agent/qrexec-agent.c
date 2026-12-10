@@ -1206,6 +1206,125 @@ static void XifLogger(int level, const char* function, const WCHAR* format, va_l
 }
 
 /**
+ * @brief Read a string sent by qrexec-client-vm: size in bytes (size_t, including the null terminator), then the string.
+ * @param server Pipe server.
+ * @param id Client id.
+ * @param string Received null-terminated string. Must be freed by the caller (also on failure).
+ * @return Error code.
+ */
+static DWORD ReadClientString(IN PIPE_SERVER server, IN LONGLONG id, OUT PWSTR* string)
+{
+    size_t size;
+    DWORD status = QpsRead(server, id, &size, sizeof(size));
+    if (ERROR_SUCCESS != status)
+        return status;
+
+    if (size < sizeof(WCHAR) || size > MAX_PATH_LONG_WSIZE || size % sizeof(WCHAR) != 0)
+        return ERROR_INVALID_DATA;
+
+    *string = malloc(size);
+    if (!*string)
+        return ERROR_OUTOFMEMORY;
+
+    status = QpsRead(server, id, *string, (DWORD)size);
+    if (ERROR_SUCCESS == status && (*string)[size / sizeof(WCHAR) - 1] != L'\0')
+        status = ERROR_INVALID_DATA;
+
+    return status;
+}
+
+/**
+ * @brief Make sure the local handler of a service request doesn't run as a different user than the client.
+ *        qrexec-wrapper runs the handler as the requested user ("(null)" means SYSTEM) and the trigger
+ *        pipe is open to everyone, so only SYSTEM clients may choose the user.
+ * @param server Pipe server.
+ * @param id Client id.
+ * @param request Request received from the client, its user name is replaced by the client's account name if needed.
+ * @return Error code.
+ */
+static DWORD SetRequestUser(IN PIPE_SERVER server, IN LONGLONG id, IN OUT PSERVICE_REQUEST request)
+{
+    HANDLE token;
+    union
+    {
+        TOKEN_USER User;
+        BYTE Buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } tokenUser;
+    SECURITY_IMPERSONATION_LEVEL level;
+    WCHAR name[UNLEN + 1];
+    WCHAR domain[MAX_PATH]; // DNLEN is too small for some account domains
+    DWORD cchName = ARRAYSIZE(name);
+    DWORD cchDomain = ARRAYSIZE(domain);
+    SID_NAME_USE sidType;
+    DWORD size;
+    BOOL gotName = FALSE;
+
+    DWORD status = QpsGetClientToken(server, id, &token);
+    if (ERROR_SUCCESS != status)
+        return status;
+
+    if (!GetTokenInformation(token, TokenImpersonationLevel, &level, sizeof(level), &size) ||
+        !GetTokenInformation(token, TokenUser, &tokenUser, sizeof(tokenUser), &size))
+    {
+        status = GetLastError();
+        goto end;
+    }
+
+    // A client can present an identification-level token of anyone who connected to its own pipe.
+    if (level < SecurityImpersonation)
+    {
+        status = ERROR_BAD_IMPERSONATION_LEVEL;
+        goto end;
+    }
+
+    if (IsWellKnownSid(tokenUser.User.User.Sid, WinLocalSystemSid))
+        goto end;
+
+    // qrexec-wrapper compares the user name with GetUserName() of the logged-on user's token
+    // (GetLoggedOnUserToken), so get the client's name the same way.
+    if (ImpersonateLoggedOnUser(token))
+    {
+        gotName = GetUserNameW(name, &cchName);
+        if (!RevertToSelf())
+            exit(win_perror("RevertToSelf"));
+    }
+
+    if (!gotName)
+    {
+        cchName = ARRAYSIZE(name);
+        if (!LookupAccountSidW(NULL, tokenUser.User.User.Sid, name, &cchName, domain, &cchDomain, &sidType))
+        {
+            status = GetLastError();
+            goto end;
+        }
+    }
+
+    // qrexec-wrapper would run the handler as SYSTEM
+    if (_wcsicmp(name, L"(null)") == 0)
+    {
+        status = ERROR_ACCESS_DENIED;
+        goto end;
+    }
+
+    if (_wcsicmp(request->UserName, name) != 0)
+        LogInfo("client '%s' requested user '%s', using the client's account", name, request->UserName);
+
+    // Always store the canonical spelling from GetUserNameW/LookupAccountSidW,
+    // because CreatePipedProcessAsUser() compares user names with wcscmp().
+    if (wcscmp(request->UserName, name) != 0)
+    {
+        free(request->UserName);
+        request->UserName = _wcsdup(name);
+        if (!request->UserName)
+            status = ERROR_OUTOFMEMORY;
+    }
+
+end:
+    CloseHandle(token);
+    return status;
+}
+
+/**
  * @brief Thread servicing a single qrexec-client-vm
  * @param param CLIENT_CONTEXT*.
  */
@@ -1214,7 +1333,7 @@ DWORD WINAPI PipeClientThread(PVOID param)
     struct CLIENT_CONTEXT* ctx = (struct CLIENT_CONTEXT*)param;
     DWORD status = ERROR_OUTOFMEMORY;
     PSERVICE_REQUEST context;
-    size_t stringSize;
+    BOOL clientConnected = TRUE;
 
     context = malloc(sizeof(SERVICE_REQUEST));
     if (!context)
@@ -1230,45 +1349,28 @@ DWORD WINAPI PipeClientThread(PVOID param)
         goto cleanup;
     }
 
-    // user size, including null terminator
-    status = QpsRead(ctx->server, ctx->id, &stringSize, sizeof(stringSize));
+    // the daemon validates these, terminate them for our own use
+    context->ServiceParams.service_name[sizeof(context->ServiceParams.service_name) - 1] = '\0';
+    context->ServiceParams.target_domain[sizeof(context->ServiceParams.target_domain) - 1] = '\0';
+
+    status = ReadClientString(ctx->server, ctx->id, &context->UserName);
     if (ERROR_SUCCESS != status)
     {
-        win_perror2(status, "QpsRead(user size)");
+        win_perror2(status, "reading user name");
         goto cleanup;
     }
 
-    context->UserName = malloc(stringSize);
-    if (!context->UserName)
-    {
-        goto cleanup;
-    }
-
-    status = QpsRead(ctx->server, ctx->id, context->UserName, (DWORD)stringSize);
+    status = ReadClientString(ctx->server, ctx->id, &context->CommandLine);
     if (ERROR_SUCCESS != status)
     {
-        win_perror2(status, "QpsRead(user)");
+        win_perror2(status, "reading command line");
         goto cleanup;
     }
 
-    // command line size, including null terminator
-    status = QpsRead(ctx->server, ctx->id, &stringSize, sizeof(stringSize));
+    status = SetRequestUser(ctx->server, ctx->id, context);
     if (ERROR_SUCCESS != status)
     {
-        win_perror2(status, "QpsRead(cmd size)");
-        goto cleanup;
-    }
-
-    context->CommandLine = malloc(stringSize);
-    if (!context->CommandLine)
-    {
-        goto cleanup;
-    }
-
-    status = QpsRead(ctx->server, ctx->id, context->CommandLine, (DWORD)stringSize);
-    if (ERROR_SUCCESS != status)
-    {
-        win_perror2(status, "QpsRead(cmd)");
+        win_perror2(status, "checking client identity");
         goto cleanup;
     }
 
@@ -1277,6 +1379,7 @@ DWORD WINAPI PipeClientThread(PVOID param)
         context->UserName, context->CommandLine, g_RequestId);
 
     QpsDisconnectClient(ctx->server, ctx->id);
+    clientConnected = FALSE;
 
     StringCbPrintfA(context->ServiceParams.request_id.ident, sizeof(context->ServiceParams.request_id.ident), "%lu", g_RequestId++);
     if (!VchanSendMessage(g_DaemonVchan, MSG_TRIGGER_SERVICE, &context->ServiceParams, sizeof(context->ServiceParams), L"trigger_service_params"))
@@ -1295,6 +1398,10 @@ DWORD WINAPI PipeClientThread(PVOID param)
     // context and user/command line will be freed in HandleService*
 
 cleanup:
+    // the connect callback took a reference to the client, release it on every path
+    if (clientConnected)
+        QpsDisconnectClient(ctx->server, ctx->id);
+
     if (status != ERROR_SUCCESS)
     {
         if (context)
