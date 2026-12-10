@@ -142,12 +142,12 @@ WCHAR *GetTempFilePath(OUT WCHAR **tempDirPath)
         return NULL;
     }
 
-    size_t cchFullPath = cchTempDirPath + cchFileName + 1;
+    size_t cchFullPath = cchTempDirPath + 1 + cchFileName + 1;
     WCHAR* fullPath = malloc(sizeof(WCHAR) * cchFullPath);
     if (!fullPath)
         exit(ERROR_OUTOFMEMORY);
 
-    StringCchPrintf(fullPath, cchFullPath, L"%s%s", *tempDirPath, fileName);
+    StringCchPrintf(fullPath, cchFullPath, L"%s\\%s", *tempDirPath, fileName);
     return fullPath;
 }
 
