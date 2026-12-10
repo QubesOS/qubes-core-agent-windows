@@ -22,16 +22,19 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 #include <stdlib.h>
-#include <shellapi.h>
 #include <rpc.h>
 #include <strsafe.h>
 
 #include <log.h>
 #include <utf8-conv.h>
 #include <qubes-io.h>
+#include <config.h>
 
 #include "dvm2.h"
+
+#define REG_CONFIG_EDITOR_VALUE L"FileEditor"
 
 HANDLE g_stdIn = INVALID_HANDLE_VALUE;
 HANDLE g_stdOut = INVALID_HANDLE_VALUE;
@@ -121,9 +124,26 @@ WCHAR *GetTempFilePath(OUT WCHAR **tempDirPath)
 
     for (int i = 0; i < DVM_FILENAME_SIZE && fileNameUtf8[i] != 0; i++)
     {
-        // replace some characters with _ (eg mimeopen have problems with some of them)
-        if (strchr(" !?\"#$%^&*()[]<>;`~", fileNameUtf8[i]))
+        // replace characters disallowed in Windows filenames (including NTFS ADS ':')
+        // or problematic for command lines
+        if (strchr(" !?\"#$%^&*()[]<>;`~:", fileNameUtf8[i]))
             fileNameUtf8[i] = '_';
+    }
+
+    // Reject empty or dot-only names (".", "..", etc.)
+    BOOL hasNonDot = FALSE;
+    for (int i = 0; i < DVM_FILENAME_SIZE && fileNameUtf8[i] != 0; i++)
+    {
+        if (fileNameUtf8[i] != '.')
+        {
+            hasNonDot = TRUE;
+            break;
+        }
+    }
+    if (!hasNonDot)
+    {
+        fprintf(stderr, "Invalid file name\n");
+        return NULL;
     }
 
     WCHAR* fileName;
@@ -142,12 +162,12 @@ WCHAR *GetTempFilePath(OUT WCHAR **tempDirPath)
         return NULL;
     }
 
-    size_t cchFullPath = cchTempDirPath + cchFileName + 1;
+    size_t cchFullPath = cchTempDirPath + 1 + cchFileName + 1;
     WCHAR* fullPath = malloc(sizeof(WCHAR) * cchFullPath);
     if (!fullPath)
         exit(ERROR_OUTOFMEMORY);
 
-    StringCchPrintf(fullPath, cchFullPath, L"%s%s", *tempDirPath, fileName);
+    StringCchPrintf(fullPath, cchFullPath, L"%s\\%s", *tempDirPath, fileName);
     return fullPath;
 }
 
@@ -211,12 +231,51 @@ cleanup:
     return retval;
 }
 
+static BOOL GetEditorPath(OUT WCHAR *editorPath, IN DWORD cchEditorPath)
+{
+    WCHAR moduleName[CFG_MODULE_MAX];
+    const WCHAR *module = NULL;
+    DWORD status;
+
+    if (CfgGetModuleName(moduleName, ARRAYSIZE(moduleName)) == ERROR_SUCCESS)
+        module = moduleName;
+
+    status = CfgReadString(module, REG_CONFIG_EDITOR_VALUE, editorPath, cchEditorPath, NULL);
+    if (status == ERROR_SUCCESS && editorPath[0] != L'\0')
+    {
+        // Allow optional surrounding quotes in the registry value.
+        size_t len = wcslen(editorPath);
+        if (len >= 2 && editorPath[0] == L'"' && editorPath[len - 1] == L'"')
+        {
+            wmemmove(editorPath, editorPath + 1, len - 2);
+            editorPath[len - 2] = L'\0';
+        }
+        if (editorPath[0] != L'\0')
+            return TRUE;
+    }
+
+    WCHAR sysDir[MAX_PATH];
+    UINT sysLen = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
+    if (sysLen == 0 || sysLen >= ARRAYSIZE(sysDir))
+    {
+        win_perror("GetSystemDirectoryW");
+        return FALSE;
+    }
+
+    if (FAILED(StringCchPrintfW(editorPath, cchEditorPath, L"%s\\notepad.exe", sysDir)))
+        return FALSE;
+
+    return TRUE;
+}
+
 int wmain(int argc, WCHAR *argv[])
 {
     UNREFERENCED_PARAMETER(argc);
     UNREFERENCED_PARAMETER(argv);
 
     WCHAR *filePath = NULL;
+    WCHAR *editorPath = NULL;
+    WCHAR *commandLine = NULL;
     int	exitCode = 1;
     WCHAR *tempDir = NULL;
 
@@ -250,46 +309,63 @@ int wmain(int argc, WCHAR *argv[])
         goto cleanup;
     }
 
-    SHELLEXECUTEINFO sei;
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_UNICODE;
-    sei.hwnd = NULL;
-    sei.lpVerb = L"open";
-    sei.lpFile = filePath;
-    sei.lpParameters = NULL;
-    sei.lpDirectory = NULL;
-    sei.nShow = SW_SHOW;
-    sei.hProcess = NULL;
-
-    LogDebug("Opening '%s'", filePath);
-
-    if (!ShellExecuteEx(&sei))
+    editorPath = (WCHAR *)malloc(MAX_PATH_LONG_WSIZE);
+    if (!editorPath)
     {
-        exitCode = win_perror("ShellExecuteEx");
+        exitCode = ERROR_OUTOFMEMORY;
+        goto cleanup;
+    }
+
+    if (!GetEditorPath(editorPath, MAX_PATH_LONG))
+    {
+        fprintf(stderr, "Failed to determine editor path\n");
+        goto cleanup;
+    }
+
+    size_t cchCmdLine = wcslen(editorPath) + wcslen(filePath) + 6;
+    commandLine = (WCHAR *)malloc(cchCmdLine * sizeof(WCHAR));
+    if (!commandLine)
+    {
+        exitCode = ERROR_OUTOFMEMORY;
+        goto cleanup;
+    }
+
+    if (FAILED(StringCchPrintfW(commandLine, cchCmdLine, L"\"%s\" \"%s\"", editorPath, filePath)))
+    {
+        exitCode = ERROR_INVALID_PARAMETER;
+        goto cleanup;
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+
+    LogDebug("Opening '%s' with '%s'", filePath, editorPath);
+
+    if (!CreateProcessW(editorPath, commandLine, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+    {
+        exitCode = win_perror("CreateProcessW");
         fprintf(stderr, "Editor startup failed: 0x%x\n", exitCode);
         goto cleanup;
     }
 
-    if (sei.hProcess == NULL)
-    {
-        fprintf(stderr, "Failed to start editor process\n");
-        exitCode = ERROR_UNIDENTIFIED_ERROR;
-        goto cleanup;
-    }
+    CloseHandle(pi.hThread);
 
     // Wait until child process exits.
-    WaitForSingleObject(sei.hProcess, INFINITE);
+    WaitForSingleObject(pi.hProcess, INFINITE);
 
     DWORD childExitCode;
-    if (!GetExitCodeProcess(sei.hProcess, &childExitCode))
+    if (!GetExitCodeProcess(pi.hProcess, &childExitCode))
     {
         exitCode = win_perror("GetExitCodeProcess");
+        CloseHandle(pi.hProcess);
         fprintf(stderr, "Cannot get editor exit code: 0x%x\n", exitCode);
         goto cleanup;
     }
 
-    // Close child process handle.
-    CloseHandle(sei.hProcess);
+    CloseHandle(pi.hProcess);
 
     if (childExitCode != ERROR_SUCCESS)
     {
@@ -317,9 +393,17 @@ int wmain(int argc, WCHAR *argv[])
     exitCode = ERROR_SUCCESS;
 
 cleanup:
+    free(commandLine);
+    free(editorPath);
     if (filePath)
+    {
         DeleteFile(filePath);
+        free(filePath);
+    }
     if (tempDir)
+    {
         RemoveDirectory(tempDir);
+        free(tempDir);
+    }
     return exitCode;
 }
